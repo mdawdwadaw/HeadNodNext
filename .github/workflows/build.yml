@@ -1,0 +1,50 @@
+name: Build HeadNodNext dylib
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-dylib:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Xcode & iOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Compile HeadNodNext.dylib (arm64)
+        run: |
+          mkdir -p build
+          xcrun -sdk iphoneos clang \
+            -arch arm64 \
+            -mios-version-min=14.0 \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -Wall \
+            -framework Foundation \
+            -framework UIKit \
+            -framework CoreMotion \
+            -framework MediaPlayer \
+            -install_name @rpath/HeadNodNext.dylib \
+            src/HeadNodNext.m \
+            -o build/HeadNodNext.dylib
+
+      - name: Verify compiled dylib
+        run: |
+          file build/HeadNodNext.dylib
+          otool -L build/HeadNodNext.dylib
+          ls -lh build/HeadNodNext.dylib
+
+      - name: Upload HeadNodNext.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HeadNodNext-dylib
+          path: build/HeadNodNext.dylib
+          retention-days: 30
