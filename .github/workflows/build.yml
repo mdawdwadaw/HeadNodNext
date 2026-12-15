@@ -46,6 +46,7 @@ jobs:
             -framework UIKit \
             -framework CoreMotion \
             -framework MediaPlayer \
+            -framework AudioToolbox \
             src/HeadNodNext.m \
             -o build/HeadNodNext.dylib
 
