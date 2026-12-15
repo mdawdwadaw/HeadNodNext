@@ -3,8 +3,9 @@
 //  HeadNodNext
 //
 //  iPhone + AirPods (CMHeadphoneMotionManager) 头部手势切歌通用注入插件
-//  - 单点头：切下一首 + 单次提示音/震动确认
-//  - 双点头（0.8 秒内连续点两下）：切上一首 + 双次提示音/震动确认
+//  - 单点头：不触发（杜绝听歌跟节奏点头或日常低头误触）
+//  - 双点头（0.8 秒内连续点两下）：切下一首 + 单次提示音/震动确认
+//  - 三点头（0.8 秒内连续点三下）：切上一首 + 双次提示音/震动确认
 //  纯 Objective-C + Runtime 实现，无任何第三方框架依赖
 //
 
@@ -34,11 +35,11 @@ static const NSTimeInterval kNodMinWindow = 0.08;
 /// 单次点头（低头到抬头回正）的最长时间窗口 (秒)，超时视为日常低头
 static const NSTimeInterval kNodMaxWindow = 0.60;
 
-/// 双点头判定窗口 (秒)：第一次点头完成后，在此时间内开始第二次点头即判定为双点头（上一首）
-static const NSTimeInterval kDoubleNodWindow = 0.80;
+/// 连点头判定窗口 (秒)：上一次点头完成后，在此时间内开始下一次点头即累加计数
+static const NSTimeInterval kMultiNodWindow = 0.80;
 
-/// 两次点头之间的最小间隔 (秒)，防止第一次抬头余震立刻触发第二次低头
-static const NSTimeInterval kSecondNodMinGap = 0.06;
+/// 两次点头之间的最小间隔 (秒)，防止上一次抬头余震立刻触发下一次低头
+static const NSTimeInterval kConsecutiveNodMinGap = 0.06;
 
 /// 切歌触发后的冷却防抖时间 (秒)
 static const NSTimeInterval kNodCooldown = 1.00;
@@ -61,9 +62,8 @@ typedef NS_ENUM(NSInteger, HNCommandType) {
 
 typedef NS_ENUM(NSInteger, HNNodState) {
     HNNodStateIdle = 0,
-    HNNodStateFirstDown = 1,
-    HNNodStateWaitingSecond = 2,
-    HNNodStateSecondDown = 3
+    HNNodStateNoddingDown = 1,
+    HNNodStateWaitingMore = 2
 };
 
 @interface HNTargetAction : NSObject
@@ -115,8 +115,9 @@ typedef NS_ENUM(NSInteger, HNNodState) {
 
 // 以下状态机字段仅在 serial motionQueue 上访问
 @property (nonatomic, assign) HNNodState nodState;
+@property (nonatomic, assign) NSInteger nodCount;
 @property (nonatomic, assign) NSTimeInterval nodDownTime;
-@property (nonatomic, assign) NSTimeInterval firstNodDoneTime;
+@property (nonatomic, assign) NSTimeInterval lastNodDoneTime;
 @property (nonatomic, assign) NSTimeInterval lastTriggerTime;
 @property (nonatomic, assign) NSUInteger pendingSequenceId;
 
@@ -149,8 +150,9 @@ typedef NS_ENUM(NSInteger, HNNodState) {
         _prevRegistry = [[HNCommandRegistry alloc] init];
         _registryLock = [[NSLock alloc] init];
         _nodState = HNNodStateIdle;
+        _nodCount = 0;
         _nodDownTime = 0;
-        _firstNodDoneTime = 0;
+        _lastNodDoneTime = 0;
         _lastTriggerTime = 0;
         _pendingSequenceId = 0;
     }
@@ -392,22 +394,33 @@ typedef NS_ENUM(NSInteger, HNNodState) {
         }];
 
         self.motionStarted = YES;
-        NSLog(@"[HeadNodNext] Headphone motion detection started (Single=Next, Double=Previous).");
+        NSLog(@"[HeadNodNext] Headphone motion detection started (Double=Next, Triple=Previous).");
     }
 }
 
-- (void)scheduleSingleNodFallbackForSequence:(NSUInteger)seq {
+- (void)finalizePendingNods {
+    NSInteger count = self.nodCount;
+    self.nodCount = 0;
+    self.nodState = HNNodStateIdle;
+
+    if (count == 2) {
+        // 连续点两下 -> 下一首
+        self.lastTriggerTime = [[NSProcessInfo processInfo] systemUptime];
+        [self triggerCommand:HNCommandTypeNext];
+    }
+    // count == 1 时直接丢弃，不触发任何动作（防误触）
+}
+
+- (void)scheduleNodWindowTimeoutForSequence:(NSUInteger)seq {
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kDoubleNodWindow * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMultiNodWindow * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || !strongSelf.motionQueue) return;
 
         [strongSelf.motionQueue addOperationWithBlock:^{
-            if (strongSelf.pendingSequenceId == seq && strongSelf.nodState == HNNodStateWaitingSecond) {
-                strongSelf.nodState = HNNodStateIdle;
-                strongSelf.lastTriggerTime = [[NSProcessInfo processInfo] systemUptime];
-                [strongSelf triggerCommand:HNCommandTypeNext];
+            if (strongSelf.pendingSequenceId == seq && strongSelf.nodState == HNNodStateWaitingMore) {
+                [strongSelf finalizePendingNods];
             }
         }];
     });
@@ -419,6 +432,7 @@ typedef NS_ENUM(NSInteger, HNNodState) {
     // 冷却防抖期，直接忽略
     if (now - self.lastTriggerTime < kNodCooldown) {
         self.nodState = HNNodStateIdle;
+        self.nodCount = 0;
         return;
     }
 
@@ -434,53 +448,49 @@ typedef NS_ENUM(NSInteger, HNNodState) {
     switch (self.nodState) {
         case HNNodStateIdle: {
             if (rx < kNodDownThreshold && isPitchDominant) {
-                self.nodState = HNNodStateFirstDown;
+                self.nodState = HNNodStateNoddingDown;
                 self.nodDownTime = now;
             }
             break;
         }
 
-        case HNNodStateFirstDown: {
+        case HNNodStateNoddingDown: {
             NSTimeInterval elapsed = now - self.nodDownTime;
             if (elapsed > kNodMaxWindow) {
+                // 低头超时未回正 -> 重置
                 self.nodState = HNNodStateIdle;
+                self.nodCount = 0;
             } else if (elapsed >= kNodMinWindow && rx > kNodUpThreshold) {
-                // 完成第一次点头：进入双点头等待窗口（0.8s 内没点第二下就触发下一首）
-                self.nodState = HNNodStateWaitingSecond;
-                self.firstNodDoneTime = now;
-                self.pendingSequenceId += 1;
-                [self scheduleSingleNodFallbackForSequence:self.pendingSequenceId];
+                // 完成一次有效点头
+                self.nodCount += 1;
+                if (self.nodCount >= 3) {
+                    // 连续三点头 -> 立刻触发上一首（无需再等窗口）
+                    self.pendingSequenceId += 1;
+                    self.nodCount = 0;
+                    self.nodState = HNNodStateIdle;
+                    self.lastTriggerTime = now;
+                    [self triggerCommand:HNCommandTypePrevious];
+                } else {
+                    // 1 次或 2 次点头 -> 进入 0.8s 等待窗口
+                    self.nodState = HNNodStateWaitingMore;
+                    self.lastNodDoneTime = now;
+                    self.pendingSequenceId += 1;
+                    [self scheduleNodWindowTimeoutForSequence:self.pendingSequenceId];
+                }
             }
             break;
         }
 
-        case HNNodStateWaitingSecond: {
-            NSTimeInterval sinceFirst = now - self.firstNodDoneTime;
-            if (sinceFirst > kDoubleNodWindow) {
-                // 超过 0.8s 没迎来第二下 -> 立刻触发单点头（下一首）并作废定时器
+        case HNNodStateWaitingMore: {
+            NSTimeInterval sinceLast = now - self.lastNodDoneTime;
+            if (sinceLast > kMultiNodWindow) {
                 self.pendingSequenceId += 1;
-                self.nodState = HNNodStateIdle;
-                self.lastTriggerTime = now;
-                [self triggerCommand:HNCommandTypeNext];
-            } else if (sinceFirst >= kSecondNodMinGap && rx < kNodDownThreshold && isPitchDominant) {
-                // 0.8s 内开始第二次快速低头 -> 取消单点头定时器，等待第二次抬头
+                [self finalizePendingNods];
+            } else if (sinceLast >= kConsecutiveNodMinGap && rx < kNodDownThreshold && isPitchDominant) {
+                // 0.8s 内开始下一次快速低头 -> 取消上一个超时定时器，继续计数
                 self.pendingSequenceId += 1;
-                self.nodState = HNNodStateSecondDown;
+                self.nodState = HNNodStateNoddingDown;
                 self.nodDownTime = now;
-            }
-            break;
-        }
-
-        case HNNodStateSecondDown: {
-            NSTimeInterval elapsed = now - self.nodDownTime;
-            if (elapsed > kNodMaxWindow) {
-                // 第二次低头没及时抬起 -> 重置
-                self.nodState = HNNodStateIdle;
-            } else if (elapsed >= kNodMinWindow && rx > kNodUpThreshold) {
-                // 完成双点头 -> 立刻触发上一首！
-                self.lastTriggerTime = now;
-                self.nodState = HNNodStateIdle;
-                [self triggerCommand:HNCommandTypePrevious];
             }
             break;
         }
@@ -498,6 +508,7 @@ typedef NS_ENUM(NSInteger, HNNodState) {
     if (self.motionQueue) {
         [self.motionQueue addOperationWithBlock:^{
             self.pendingSequenceId += 1;
+            self.nodCount = 0;
             self.nodState = HNNodStateIdle;
         }];
     }
