@@ -6,40 +6,53 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-dylib:
-    runs-on: macos-latest
+  build-dylib-linux:
+    name: Fast Cross-Compile (Ubuntu)
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check Xcode & iOS SDK
+      - name: Install clang & lld
         run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm
 
-      - name: Compile HeadNodNext.dylib (arm64)
+      - name: Fetch latest iOS SDK stub from theos/sdks
+        run: |
+          git clone --depth 1 --filter=blob:none --no-checkout https://github.com/theos/sdks.git sdks
+          cd sdks
+          SDK_DIR=$(git ls-tree --name-only HEAD | grep '^iPhoneOS.*\.sdk$' | sort -V | tail -n 1)
+          echo "SDK_DIR=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "Using SDK: $SDK_DIR"
+          git sparse-checkout set "$SDK_DIR"
+          git checkout
+
+      - name: Cross-compile HeadNodNext.dylib (arm64)
         run: |
           mkdir -p build
-          xcrun -sdk iphoneos clang \
-            -arch arm64 \
-            -mios-version-min=14.0 \
+          clang \
+            --target=arm64-apple-ios14.0 \
+            -isysroot "sdks/${SDK_DIR}" \
             -dynamiclib \
             -fobjc-arc \
+            -fobjc-runtime=ios-14.0 \
+            -fuse-ld=lld \
             -O2 \
             -Wall \
+            -Wl,-install_name,@rpath/HeadNodNext.dylib \
             -framework Foundation \
             -framework UIKit \
             -framework CoreMotion \
             -framework MediaPlayer \
-            -install_name @rpath/HeadNodNext.dylib \
             src/HeadNodNext.m \
             -o build/HeadNodNext.dylib
 
       - name: Verify compiled dylib
         run: |
           file build/HeadNodNext.dylib
-          otool -L build/HeadNodNext.dylib
+          llvm-objdump --macho --dylibs-used build/HeadNodNext.dylib
           ls -lh build/HeadNodNext.dylib
 
       - name: Upload HeadNodNext.dylib artifact
